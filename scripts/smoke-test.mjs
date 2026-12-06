@@ -78,7 +78,15 @@ try {
     // so DevToolsActivePort isn't reliable. The local endpoint is also logged.
     const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(readFileSync(path.join(output, 'console.log'), 'utf8'));
     if (match) {
-      const targets = await fetch(`http://127.0.0.1:${match[1]}/json/list`, { signal: AbortSignal.timeout(5000) }).then(r => r.json());
+      // The main process can stall for several seconds during startup; treat a
+      // slow or refused DevTools endpoint as a retry rather than a failure.
+      let targets;
+      try {
+        targets = await fetch(`http://127.0.0.1:${match[1]}/json/list`, { signal: AbortSignal.timeout(5000) }).then(r => r.json());
+      } catch {
+        await delay(1000);
+        continue;
+      }
       writeFileSync(path.join(output, 'targets.json'), JSON.stringify(targets, null, 2));
       page = targets.find(target => target.type === 'page' && /\/renderer\/index\.html/.test(target.url));
       if (page) break;
