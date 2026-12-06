@@ -1,11 +1,16 @@
+import io
 import json
 from pathlib import Path
 import plistlib
 import struct
+import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from build import electron_version, extract_asar, patch_linux, pack_unpacked_asar, validate_runtime_version
+from build import (electron_version, extract_asar, mac_app_contents, metadata, node_runtime,
+                   patch_linux, pack_unpacked_asar, validate_runtime_version)
 
 
 class BuildTests(unittest.TestCase):
@@ -21,6 +26,43 @@ class BuildTests(unittest.TestCase):
         archive.write_bytes(struct.pack("<II", 4, len(body)) + body + data)
         return archive
 
+    def test_international_metadata_uses_global_update_and_download_hosts(self):
+        response = {
+            "version": "5.12.3.45607466",
+            "url": "https://download.codebuddy.ai/workbuddy/saas/darwin-x64/"
+                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
+            result = metadata("workbuddy-darwin-x64")
+        self.assertEqual(run.call_args.args[-1],
+                         "https://www.workbuddy.ai/v2/update?platform=workbuddy-darwin-x64")
+        self.assertEqual(result["packageVersion"], "5.12.3.45607466-0c00400a")
+
+    def test_china_metadata_is_reserved_for_linux_runtime_donor(self):
+        response = {
+            "version": "5.11.8.45417984",
+            "url": "https://download.codebuddy.cn/workbuddy/saas/linux-x64-deb/"
+                  "WorkBuddy-linux-x64-deb-5.11.8.45417984-2cb2a2cb.deb",
+            "sha256hash": "b" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
+            result = metadata("workbuddy-linux-x64-deb", edition="china")
+        self.assertEqual(run.call_args.args[-1],
+                         "https://copilot.tencent.com/v2/update?platform=workbuddy-linux-x64-deb")
+        self.assertEqual(result["packageVersion"], "5.11.8.45417984-2cb2a2cb")
+
+    def test_international_metadata_rejects_china_download_host(self):
+        response = {
+            "version": "5.12.3.45607466",
+            "url": "https://download.codebuddy.cn/workbuddy/saas/darwin-x64/"
+                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))):
+            with self.assertRaisesRegex(ValueError, "Unexpected upstream metadata"):
+                metadata("workbuddy-darwin-x64")
+
     def test_framework_version_is_read_from_source(self):
         # A future source version must not inherit the packaging host's runtime.
         plist = self.root / "Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"
@@ -31,6 +73,56 @@ class BuildTests(unittest.TestCase):
     def test_missing_framework_fails(self):
         with self.assertRaises(ValueError):
             electron_version(self.root)
+
+    def test_international_app_bundle_name_is_discovered(self):
+        contents = self.root / "WorkBuddy AI.app/Contents"
+        contents.mkdir(parents=True)
+        self.assertEqual(mac_app_contents(self.root), contents)
+
+    def test_multiple_app_bundles_are_rejected(self):
+        for name in ("WorkBuddy.app", "WorkBuddy AI.app"):
+            (self.root / name / "Contents").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Expected one macOS app bundle"):
+            mac_app_contents(self.root)
+
+    def test_node_runtime_keeps_matching_release(self):
+        runtime = self.root / "node"
+        (runtime / "bin").mkdir(parents=True)
+        with patch("build.run", return_value=SimpleNamespace(stdout="v22.23.4\n")) as run, \
+                patch("build.download") as download:
+            node_runtime(runtime, "22.23.4", "x64")
+        self.assertEqual(run.call_args.args, (runtime / "bin/node", "--version"))
+        download.assert_not_called()
+
+    def test_node_runtime_restores_declared_release_from_upstream(self):
+        runtime = self.root / "node"
+        (runtime / "bin").mkdir(parents=True)
+        (runtime / "stale").write_text("old")
+        archive = self.root / "node.tar.xz"
+        payload = b"#!/bin/sh\necho v22.23.4\n"
+        with tarfile.open(archive, "w:xz") as tar:
+            member = tarfile.TarInfo("node-v22.23.4-linux-x64/bin/node")
+            member.size = len(payload)
+            tar.addfile(member, io.BytesIO(payload))
+        sums = "a" * 64 + "  node-v22.23.4-linux-x64.tar.xz\n"
+        downloads = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "curl":
+                return SimpleNamespace(stdout=sums)
+            return SimpleNamespace(stdout="v22.22.2\n")
+
+        def fake_download(url, checksum=None, filename=None):
+            downloads.append((url, checksum))
+            return archive
+
+        with patch("build.run", side_effect=fake_run), \
+                patch("build.download", side_effect=fake_download):
+            node_runtime(runtime, "22.23.4", "x64")
+        self.assertEqual((runtime / "bin/node").read_text(), payload.decode())
+        self.assertFalse((runtime / "stale").exists())
+        self.assertEqual(downloads, [("https://nodejs.org/dist/v22.23.4/"
+                                      "node-v22.23.4-linux-x64.tar.xz", "a" * 64)])
 
     def test_packed_files_sidecars_and_executable_permissions(self):
         archive = self.archive({
