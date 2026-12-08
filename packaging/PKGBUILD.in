@@ -4,7 +4,7 @@ pkgver=@PKGVER@
 pkgrel=@PKGREL@
 pkgdesc='Unofficial macOS-to-Linux port of Tencent WorkBuddy'
 arch=('@ARCH@')
-url='https://www.workbuddy.cn/app'
+url='https://www.workbuddy.ai'
 license=('LicenseRef-WorkBuddy' 'MIT')
 depends=('alsa-lib' 'at-spi2-core' 'cairo' 'dbus' 'expat' 'gcc-libs'
          'glib2' 'glibc' 'gtk3' 'libcups' 'libdrm' 'libx11' 'libxcb'

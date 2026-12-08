@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "Build and verify the unofficial macOS-to-Linux WorkBuddy port",
+  "repository": "github:comicsplug-cmd/workbuddy-linux",
   "license": "MIT",
   "scripts": {
     "build": "./scripts/build-linux.sh",

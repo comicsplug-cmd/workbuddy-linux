@@ -2,6 +2,8 @@
 """Port the macOS resources, keeping a standard Electron resources layout."""
 import argparse
 import base64
+from email.utils import formatdate
+import gzip
 import hashlib
 import json
 import os
@@ -17,8 +19,15 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "work/cache"
-UPDATE = "https://copilot.tencent.com/v2/update?platform="
-PACKAGING_REVISION = 3
+UPDATE = {
+    "international": "https://www.workbuddy.ai/v2/update?platform=",
+    "china": "https://copilot.tencent.com/v2/update?platform=",
+}
+PACKAGING_REVISION = 9
+
+# Small metadata requests should ride out transient HTTP failures; large
+# downloads use the same retries but no total transfer timeout.
+CURL_SMALL = ("--retry", "5", "--retry-all-errors", "--connect-timeout", "30", "--max-time", "60")
 
 
 def run(*args, **kwargs):
@@ -33,23 +42,38 @@ def digest(path, algorithm="sha256"):
 def download(url, checksum=None, filename=None):
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / (filename or url.rsplit("/", 1)[-1])
-    if not path.exists():
-        partial = path.with_name(path.name + ".partial")
-        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
-            "--connect-timeout", "30", "--output", partial, url)
+    if path.exists():
+        if checksum is None or digest(path).hex() == checksum.lower():
+            return path
+        path.unlink(missing_ok=True)
+
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".partial", dir=CACHE)
+    os.close(descriptor)
+    partial = Path(temporary)
+    try:
+        run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "5",
+            "--retry-all-errors", "--connect-timeout", "30", "--output", partial, url)
+        if checksum and digest(partial).hex() != checksum.lower():
+            raise ValueError(f"SHA-256 mismatch: {url}")
         partial.replace(path)
-    if checksum and digest(path).hex() != checksum.lower():
-        raise ValueError(f"SHA-256 mismatch: {path}; remove this cached download and retry")
+    finally:
+        partial.unlink(missing_ok=True)
     return path
 
 
-def metadata(platform):
+def metadata(platform, edition="international"):
     # Refresh metadata on every build; only binary downloads are cached.
-    result = run("curl", "-fsSL", "--retry", "3", "--max-time", "60", UPDATE + platform,
+    if edition not in UPDATE:
+        raise ValueError(f"Unknown WorkBuddy edition: {edition}")
+    result = run("curl", "-fsSL", *CURL_SMALL, UPDATE[edition] + platform,
                  capture_output=True, text=True)
     data = json.loads(result.stdout)
     target = platform.removeprefix("workbuddy-")
-    pattern = r"https://download\.codebuddy\.cn/workbuddy/saas/" + re.escape(target) + r"/WorkBuddy-" + re.escape(target) + r"-(\d+(?:\.\d+)+)-([0-9a-f]+)\.(zip|deb)"
+    download_domain = "codebuddy.ai" if edition == "international" else "codebuddy.cn"
+    pattern = (r"https://download\." + re.escape(download_domain) +
+               r"/workbuddy/saas/" + re.escape(target) + r"/WorkBuddy-" + re.escape(target) +
+               r"-(\d+(?:\.\d+)+)-([0-9a-f]+)\.(zip|deb)")
     match = re.fullmatch(pattern, data["url"])
     if not match or match[1] != data["version"]:
         raise ValueError(f"Unexpected upstream metadata for {platform}: {data}")
@@ -65,6 +89,16 @@ def electron_version(contents):
     if len(versions) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+", next(iter(versions))):
         raise ValueError(f"Cannot determine Electron version from source framework: {versions}")
     return versions.pop()
+
+
+def mac_app_contents(directory):
+    bundles = sorted(path for path in directory.glob("*.app") if path.is_dir())
+    if len(bundles) != 1:
+        raise ValueError(f"Expected one macOS app bundle in {directory}, found {[path.name for path in bundles]}")
+    contents = bundles[0] / "Contents"
+    if not contents.is_dir():
+        raise ValueError(f"Missing Contents directory in macOS app bundle: {bundles[0]}")
+    return contents
 
 
 def safe_path(root, relative):
@@ -120,6 +154,16 @@ def extract_asar(archive, destination):
                     elif re.search(r"(?:^|/)(?:darwin[-_]|win32[-_]|freebsd[-_]|openbsd[-_]|musl[-_]|linux[-_])", relative):
                         # The macOS ZIP omits other platforms' sidecars.
                         # Required Linux bindings are restored and loaded below.
+                        skipped.append(relative)
+                    elif re.search(r"(?:^|/)node-screenshots-(?:darwin|win32|linux)-", relative):
+                        # The archive indexes optional platform packages but
+                        # omits their sidecars; the matching Linux package is
+                        # restored from npm during the build.
+                        skipped.append(relative)
+                    elif re.search(r"(?:^|/)node-addon-api/", relative) or relative.startswith("node_modules/node-gyp/"):
+                        # These absent files are native-module build headers
+                        # and tooling, not runtime files. Linux native modules
+                        # are supplied as verified prebuilt packages below.
                         skipped.append(relative)
                     else:
                         raise FileNotFoundError(f"Required ASAR sidecar is missing: {relative}")
@@ -203,17 +247,79 @@ def validate_runtime_version(source_version, runtime_version):
         raise ValueError(f"Tencent Linux Electron {runtime_version} does not match source framework {source_version}")
 
 
+def node_runtime(destination, version, machine):
+    """Use the exact upstream Node release the macOS app declares.
+
+    The China donor's runtime can lag the international app, but its Node
+    build is an unmodified nodejs.org release, so the declared version is
+    restored from upstream instead of relaxing the runtime check. The archive
+    is overlaid on the donor directory rather than replacing it wholesale;
+    every path the archive carries, including bin/node, is overwritten.
+    """
+    current = run(destination / "bin/node", "--version", capture_output=True, text=True).stdout.strip()
+    if current.removeprefix("v") == version:
+        return
+    name = f"node-v{version}-linux-{machine}.tar.xz"
+    base = f"https://nodejs.org/dist/v{version}"
+    sums = run("curl", "-fsSL", *CURL_SMALL, f"{base}/SHASUMS256.txt",
+               capture_output=True, text=True).stdout
+    match = re.search(r"^([0-9a-f]{64})  " + re.escape(name) + r"$", sums, re.MULTILINE)
+    if not match:
+        raise ValueError(f"Cannot verify Node {version} runtime: {name}")
+    archive = download(f"{base}/{name}", match[1])
+    unpack_tar(archive, destination, strip=1)
+
+
 def npm_package(name, version, destination):
     url = "https://registry.npmjs.org/" + name + "/" + version
-    info = json.loads(run("curl", "-fsSL", "--retry", "3", url, capture_output=True, text=True).stdout)
+    info = json.loads(run("curl", "-fsSL", *CURL_SMALL, url, capture_output=True, text=True).stdout)
     dist = info["dist"]
     archive = download(dist["tarball"])
     algorithm, expected = dist["integrity"].split("-", 1)
     if base64.b64encode(digest(archive, algorithm)).decode() != expected:
+        archive.unlink(missing_ok=True)
         raise ValueError(f"npm integrity mismatch: {name}@{version}")
+    stale = None
     if destination.exists():
-        shutil.rmtree(destination)
-    unpack_tar(archive, destination, strip=1)
+        # The macOS tree already contains a package of the same name with
+        # Mach-O natives. Move it aside instead of deleting thousands of
+        # files; it is never resolvable under the original package name.
+        stale = destination.with_name(destination.name + ".stale")
+        while stale.exists():
+            stale = stale.with_name(stale.name + ".old")
+        destination.rename(stale)
+    try:
+        unpack_tar(archive, destination, strip=1)
+    except Exception:
+        if destination.exists():
+            shutil.rmtree(destination)
+        if stale is not None and stale.exists():
+            stale.rename(destination)
+        raise
+    if stale is not None:
+        shutil.rmtree(stale)
+
+
+def github_release_asset(repository, tag, filename):
+    api_url = f"https://api.github.com/repos/{repository}/releases/tags/{tag}"
+    release = json.loads(run("curl", "-fsSL", *CURL_SMALL, api_url,
+                             capture_output=True, text=True).stdout)
+    assets = release.get("assets")
+    matches = [
+        asset for asset in assets
+        if isinstance(asset, dict) and asset.get("name") == filename
+    ] if isinstance(assets, list) else []
+    if len(matches) != 1:
+        raise ValueError(f"Expected one GitHub release asset {repository}/{tag}/{filename}")
+
+    asset = matches[0]
+    url = f"https://github.com/{repository}/releases/download/{tag}/{filename}"
+    if asset.get("browser_download_url") != url:
+        raise ValueError(f"Unexpected GitHub release asset URL for {filename}")
+    expected = asset.get("digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", expected):
+        raise ValueError(f"GitHub release asset has no SHA-256 digest: {filename}")
+    return download(url, expected.removeprefix("sha256:"))
 
 
 def package_json(app, module=None):
@@ -242,6 +348,114 @@ def patch_linux(app):
     return ["Use upstream IM fallback on Linux (native enterprise IM SDK unavailable)"]
 
 
+def write_debian_metadata(package, package_version, version, electron, arch):
+    """Write the control data and policy files a Debian package needs.
+
+    Kept separate from the payload assembly so the packaging rules can be
+    exercised by the unit tests without downloading the application.
+    """
+    control = package / "DEBIAN/control"
+    control.parent.mkdir(parents=True, exist_ok=True)
+    size = run("du", "-sk", package, capture_output=True, text=True).stdout.split()[0]
+    control.write_text(f"""Package: workbuddy
+Version: {package_version}
+Architecture: {arch}
+Maintainer: comicsplug-cmd
+Installed-Size: {size}
+Depends: libasound2t64 | libasound2, libatk-bridge2.0-0, libatk1.0-0, libatspi2.0-0t64 | libatspi2.0-0, libc6 (>= 2.31), libcairo2, libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0, libgtk-3-0, libnotify4, libnspr4, libnss3, libpango-1.0-0, libsecret-1-0, libudev1, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2, libxss1, libxtst6, libuuid1, libatomic1, libstdc++6, zlib1g, xdg-utils
+Recommends: libayatana-appindicator3-1 | libappindicator3-1, imagemagick
+Conflicts: workbuddy-port
+Replaces: workbuddy-port
+Section: utils
+Priority: optional
+Homepage: https://www.workbuddy.ai
+Description: Unofficial macOS-to-Linux port of Tencent WorkBuddy
+ Includes matching Tencent Linux Electron and native modules.
+ Uses the standard WorkBuddy command, installation and profile paths.
+""")
+    docs = package / "usr/share/doc/workbuddy"
+    docs.mkdir(parents=True, exist_ok=True)
+    copy(ROOT / "LICENSE", docs / "packaging-LICENSE")
+    (docs / "copyright").write_text("""Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: WorkBuddy
+Source: https://www.workbuddy.ai
+Comment: Unofficial repackaging of Tencent's macOS build of WorkBuddy for Linux.
+ This package is not produced, endorsed or supported by Tencent.
+
+Files: *
+Copyright: 2026 Tencent Technology (Shenzhen) Company Limited
+License: LicenseRef-WorkBuddy
+ WorkBuddy is proprietary software and no license to it is granted here.
+ The application resources are redistributed unmodified apart from the single
+ Linux compatibility patch recorded in opt/WorkBuddy/port-manifest.json.
+ See opt/WorkBuddy/NOTICE-linux.txt for the notice shipped with this build.
+
+Files: opt/WorkBuddy/LICENSES.chromium.html
+Copyright: 2026 The Chromium Authors
+License: BSD-3-Clause
+ The full Chromium/Electron third-party license text is installed in this file.
+
+Files: opt/WorkBuddy/LICENSE.electron.txt
+Copyright: 2026 Electron contributors
+License: MIT
+ The Electron license text is installed in this file.
+
+Files: debian/*
+Copyright: 2026 acgq
+           2026 comicsplug-cmd
+License: MIT
+ The build and packaging scripts are licensed under the MIT license; the full
+ text is installed as /usr/share/doc/workbuddy/packaging-LICENSE.
+""")
+    changelog = (
+        f"workbuddy ({package_version}) unstable; urgency=medium\n\n"
+        f"  * Repackage WorkBuddy {version} from the upstream macOS build.\n"
+        f"  * Reuse Tencent's Linux Electron {electron} runtime and native modules.\n\n"
+        f" -- comicsplug-cmd <comicsplug-cmd@users.noreply.github.com>  "
+        + formatdate(localtime=True) + "\n")
+    (docs / "changelog.Debian.gz").write_bytes(gzip.compress(changelog.encode(), mtime=0))
+    # dpkg verifies the payload against md5sums on upgrade.
+    sums = []
+    for path in sorted(package.rglob("*")):
+        if path.is_file() and "DEBIAN" not in path.relative_to(package).parts:
+            sums.append(f"{hashlib.md5(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}\n")
+    (package / "DEBIAN/md5sums").write_text("".join(sums))
+    cache_refresh = """refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+}
+"""
+    launcher_repair = """ensure_launcher() {
+    if [ ! -x /usr/bin/workbuddy ]; then
+        rm -f /usr/bin/workbuddy
+        printf '%s\\n' '#!/bin/sh' 'exec /opt/WorkBuddy/launch-workbuddy "$@"' > /usr/bin/workbuddy
+        chmod 0755 /usr/bin/workbuddy
+    fi
+}
+"""
+    # Without these the URL handler and the icon stay unregistered until some
+    # unrelated package happens to rebuild the caches.
+    (package / "DEBIAN/postinst").write_text(
+        "#!/bin/sh\nset -e\n\n" + cache_refresh + "\n" + launcher_repair
+        + '\nif [ "$1" = configure ]; then\n    ensure_launcher\n    refresh_caches\nfi\n\nexit 0\n')
+    (package / "DEBIAN/postrm").write_text(
+        "#!/bin/sh\nset -e\n\n" + cache_refresh
+        + '\nif [ "$1" = remove ] || [ "$1" = purge ]; then\n    refresh_caches\nfi\n\nexit 0\n')
+    for name in ("postinst", "postrm"):
+        (package / "DEBIAN" / name).chmod(0o755)
+    # Files copied from the working tree keep its group-write bit.
+    for path in package.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o755)
+        elif path.name != "chrome-sandbox":
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+    (package / "opt/WorkBuddy/chrome-sandbox").chmod(0o4755)
+
+
 def build(args):
     arch = os.environ.get("ARCH", "amd64")
     if arch not in ("amd64", "arm64"):
@@ -263,7 +477,7 @@ def build(args):
     source = download(mac["url"], mac["sha256hash"])
     with zipfile.ZipFile(source) as archive:
         archive.extractall(work / "mac")
-    contents = work / "mac/WorkBuddy.app/Contents"
+    contents = mac_app_contents(work / "mac")
     electron = electron_version(contents)
     override = os.environ.get("ELECTRON_VERSION")
     if override and override != electron:
@@ -271,7 +485,9 @@ def build(args):
     print(f"WorkBuddy {version}: source Electron {electron}, Linux {machine}", flush=True)
     # A stock Electron of the same version lacks Tencent's workbuddyStorage
     # API. Preserve the vendor runtime and its storage keys and loading fuses.
-    linux = metadata(f"workbuddy-linux-{machine}-deb")
+    # The international feed's Linux artifact is stale; use only the China
+    # feed's matching Tencent Electron runtime as a donor for the global app.
+    linux = metadata(f"workbuddy-linux-{machine}-deb", edition="china")
     donor = download(linux["url"], linux["sha256hash"])
     run("dpkg-deb", "-x", donor, work / "linux")
     linux_runtime = work / "linux/opt/WorkBuddy"
@@ -294,18 +510,22 @@ def build(args):
     copy(native / "runtime", resources / "runtime")
     runtime_source = app / "main/shell-env-async.js"
     main_code = (runtime_source if runtime_source.exists() else app / "main/index.js").read_text()
-    runtime_versions = {}
-    for name, command, pattern in [
-        ("node", "node", r'name:`node`,archiveFile:`node\.tar\.gz`,version:`([^`]+)`'),
-        ("python", "python3", r'name:`python`,archiveFile:`python\.tar\.gz`,version:`([^`]+)`'),
+    expected_runtimes = {}
+    for name, pattern in [
+        ("node", r'name:`node`,archiveFile:`node\.tar\.gz`,version:`([^`]+)`'),
+        ("python", r'name:`python`,archiveFile:`python\.tar\.gz`,version:`([^`]+)`'),
     ]:
         expected = re.search(pattern, main_code)
         if not expected:
             raise ValueError(f"Source runtime declaration changed: {name}")
+        expected_runtimes[name] = expected[1]
+    node_runtime(resources / "runtime/node", expected_runtimes["node"], machine)
+    runtime_versions = {}
+    for name, command in [("node", "node"), ("python", "python3")]:
         output = run(resources / "runtime" / name / "bin" / command, "--version", capture_output=True, text=True).stdout.strip()
-        if output.removeprefix("v").removeprefix("Python ") != expected[1]:
-            raise ValueError(f"Linux donor runtime {output} does not match macOS {name} {expected[1]}")
-        runtime_versions[name] = expected[1]
+        if output.removeprefix("v").removeprefix("Python ") != expected_runtimes[name]:
+            raise ValueError(f"Linux donor runtime {output} does not match macOS {name} {expected_runtimes[name]}")
+        runtime_versions[name] = expected_runtimes[name]
     native_cli = native / "app.asar.unpacked/cli"
     for name in [f"ripgrep/{machine}-linux", f"genie-trash/linux-{machine}"]:
         copy(native_cli / "vendor" / name, app / "cli/vendor" / name)
@@ -318,7 +538,8 @@ def build(args):
     if "better-sqlite3" in package_json(app)["dependencies"]:
         sqlite_version = package_json(app, "better-sqlite3")["version"]
         sqlite_file = f"better-sqlite3-v{sqlite_version}-electron-v{abi}-linux-{machine}.tar.gz"
-        sqlite_archive = download(f"https://github.com/WiseLibs/better-sqlite3/releases/download/v{sqlite_version}/{sqlite_file}")
+        sqlite_archive = github_release_asset(
+            "WiseLibs/better-sqlite3", f"v{sqlite_version}", sqlite_file)
         unpack_tar(sqlite_archive, modules / "better-sqlite3")
     elif 'require("node:sqlite")' in (app / "main/sqlite.js").read_text():
         sqlite_version = "node:sqlite"
@@ -330,6 +551,9 @@ def build(args):
     pty_module = f"@lydell/node-pty-linux-{machine}"
     npm_package(pty_module, pty_version, modules / pty_module)
     copy(modules / pty_module, app / "cli/node_modules" / pty_module)
+    screenshots_name = f"node-screenshots-linux-{machine}-gnu"
+    screenshots_version = package_json(app, "node-screenshots")["optionalDependencies"][screenshots_name]
+    npm_package(screenshots_name, screenshots_version, modules / screenshots_name)
     harness_version = None
     if (modules / "@genie/agent-harness").exists():
         harness_name = f"@tencent-ai/agent-harness-linux-{machine}"
@@ -357,7 +581,8 @@ def build(args):
         "Sources and platform helper provenance: port-manifest.json.\n")
     manifest = dict(version=version, packagingRevision=PACKAGING_REVISION, source=mac, linuxHelpers=linux,
                     electron=electron, tencentElectron=runtime_version, electronABI=abi, runtimes=runtime_versions,
-                    nativeModules=dict(sqlite=sqlite_version, koffi=koffi_version, pty=pty_version, sandbox=sandbox_version,
+                    nativeModules=dict(sqlite=sqlite_version, koffi=koffi_version, pty=pty_version,
+                                       screenshots=screenshots_version, sandbox=sandbox_version,
                                        harness=harness_version),
                     omittedSidecars=skipped, patches=patches,
                     sqliteArtifactSHA256=digest(sqlite_archive).hex() if sqlite_archive else None)
@@ -386,29 +611,9 @@ def build(args):
         launch.chmod(0o755)
         copy(ROOT / "WorkBuddy.desktop", package / "usr/share/applications/workbuddy.desktop")
         copy(app / "resources/icon.png", package / "usr/share/icons/hicolor/1024x1024/apps/workbuddy.png")
-        control = package / "DEBIAN/control"
-        control.parent.mkdir()
-        size = run("du", "-sk", package, capture_output=True, text=True).stdout.split()[0]
-        control.write_text(f"""Package: workbuddy
-Version: {package_version}
-Architecture: {arch}
-Maintainer: acgq
-Installed-Size: {size}
-Depends: libasound2t64 | libasound2, libatk-bridge2.0-0, libatk1.0-0, libc6 (>= 2.31), libcairo2, libcups2, libdbus-1-3, libdrm2, libexpat1, libgbm1, libglib2.0-0, libgtk-3-0, libnspr4, libnss3, libpango-1.0-0, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2, libatomic1, libstdc++6, zlib1g, xdg-utils
-Recommends: libayatana-appindicator3-1 | libappindicator3-1
-Conflicts: workbuddy-port
-Replaces: workbuddy-port
-Section: utils
-Priority: optional
-Homepage: https://www.workbuddy.cn/app
-Description: Unofficial macOS-to-Linux port of Tencent WorkBuddy
- Includes matching Tencent Linux Electron and native modules.
- Uses the standard WorkBuddy command, installation and profile paths.
-""")
-        (package / "opt/WorkBuddy/chrome-sandbox").chmod(0o4755)
-        copy(ROOT / "LICENSE", package / "usr/share/doc/workbuddy/packaging-LICENSE")
+        write_debian_metadata(package, package_version, version, electron, arch)
         output = dist / f"workbuddy_{package_version}_{arch}.deb"
-        run("dpkg-deb", "--root-owner-group", "--build", package, output)
+        run("dpkg-deb", "--root-owner-group", "-Zzstd", "--build", package, output)
         outputs.append(output)
     for output in outputs:
         output.with_name(output.name + ".sha256").write_text(digest(output).hex() + "  " + output.name + "\n")
