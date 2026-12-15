@@ -8,7 +8,7 @@
 **Run the latest international [WorkBuddy](https://www.workbuddy.ai) desktop app on Linux.**
 
 Tencent's official Linux build trails the macOS release by several versions — the
-international Linux feed still serves 5.5.2 while macOS is on 5.12.3. This project
+international Linux feed still serves 5.5.2 while macOS is on 5.12.x. This project
 rebuilds each macOS release for Linux in CI using Tencent's own Linux Electron
 runtime, then publishes installable Debian/Ubuntu packages and a portable archive.
 
@@ -22,7 +22,7 @@ runtime, then publishes installable Debian/Ubuntu packages and a portable archiv
 
 | | |
 |---|---|
-| **App** | WorkBuddy international edition, latest macOS release (currently 5.12.3.45607466) |
+| **App** | WorkBuddy international edition, latest macOS release (whatever the feed serves) |
 | **Runtime** | Tencent Electron 37.10.3 (Linux x64, ABI 136) from Tencent's Linux package |
 | **Packages** | `.deb` for Debian/Ubuntu/Mint/Pop!_OS, portable `.tar.gz`, Arch recipe |
 | **Updates** | Checked daily at 08:00 UTC+8; a new upstream version is rebuilt and released automatically |
