@@ -111,7 +111,7 @@ def safe_path(root, relative):
     return result
 
 
-def extract_asar(archive, destination):
+def extract_asar(archive, destination, recover_sidecar=None):
     """Extract packed and sidecar files; never create fake native binaries."""
     destination.mkdir(parents=True)
     sidecar = archive.with_name(archive.name + ".unpacked")
@@ -155,18 +155,11 @@ def extract_asar(archive, destination):
                         # The macOS ZIP omits other platforms' sidecars.
                         # Required Linux bindings are restored and loaded below.
                         skipped.append(relative)
-                    elif re.search(r"(?:^|/)node-screenshots-(?:darwin|win32|linux)-", relative):
-                        # The archive indexes optional platform packages but
-                        # omits their sidecars; the matching Linux package is
-                        # restored from npm during the build.
-                        skipped.append(relative)
-                    elif re.search(r"(?:^|/)node-addon-api/", relative) or relative.startswith("node_modules/node-gyp/"):
-                        # These absent files are native-module build headers
-                        # and tooling, not runtime files. Linux native modules
-                        # are supplied as verified prebuilt packages below.
-                        skipped.append(relative)
                     else:
-                        raise FileNotFoundError(f"Required ASAR sidecar is missing: {relative}")
+                        data = recover_sidecar(relative, entry) if recover_sidecar else None
+                        if data is None:
+                            raise FileNotFoundError(f"Required ASAR sidecar is missing: {relative}")
+                        target.write_bytes(data)
                 else:
                     offset, count = int(entry["offset"]), entry["size"]
                     if offset < 0 or count < 0 or 8 + size + offset + count > archive.stat().st_size:
@@ -247,27 +240,21 @@ def validate_runtime_version(source_version, runtime_version):
         raise ValueError(f"Tencent Linux Electron {runtime_version} does not match source framework {source_version}")
 
 
-def node_runtime(destination, version, machine):
-    """Use the exact upstream Node release the macOS app declares.
+def published_node_checksum(version, filename):
+    """Fetch the vendor checksum for a Node release that is not pinned yet.
 
-    The China donor's runtime can lag the international app, but its Node
-    build is an unmodified nodejs.org release, so the declared version is
-    restored from upstream instead of relaxing the runtime check. The archive
-    is overlaid on the donor directory rather than replacing it wholesale;
-    every path the archive carries, including bin/node, is overwritten.
+    A new app release can declare a Node the pinned table does not know about.
+    Failing the build there would mean the port silently stops tracking
+    upstream, so the checksum is read from nodejs.org's signed-into-HTTPS
+    manifest instead. Pin the result in NODE_RELEASE_SHA256 afterwards.
     """
-    current = run(destination / "bin/node", "--version", capture_output=True, text=True).stdout.strip()
-    if current.removeprefix("v") == version:
-        return
-    name = f"node-v{version}-linux-{machine}.tar.xz"
     base = f"https://nodejs.org/dist/v{version}"
     sums = run("curl", "-fsSL", *CURL_SMALL, f"{base}/SHASUMS256.txt",
                capture_output=True, text=True).stdout
-    match = re.search(r"^([0-9a-f]{64})  " + re.escape(name) + r"$", sums, re.MULTILINE)
+    match = re.search(r"^([0-9a-f]{64})  " + re.escape(filename) + r"$", sums, re.MULTILINE)
     if not match:
-        raise ValueError(f"Cannot verify Node {version} runtime: {name}")
-    archive = download(f"{base}/{name}", match[1])
-    unpack_tar(archive, destination, strip=1)
+        raise ValueError(f"Cannot verify Node {version} runtime: {filename}")
+    return match[1]
 
 
 def npm_package(name, version, destination):
@@ -322,6 +309,74 @@ def github_release_asset(repository, tag, filename):
     return download(url, expected.removeprefix("sha256:"))
 
 
+# WorkBuddy 5.12.3 indexes files from these npm packages in its macOS
+# ASAR but omits them from the ZIP sidecar. Only recover entries from pinned
+# packages when the bytes match the authoritative ASAR size and SHA-256.
+ASAR_NPM_RECOVERY = {
+    "@tencent/qimei-node/node_modules/node-addon-api": ("8.1.0", ("bugs", "contributors", "keywords", "scripts")),
+    "node-addon-api": ("8.5.0", ("bugs", "contributors", "keywords", "scripts")),
+    "node-pty/node_modules/node-addon-api": ("7.1.1", ("bugs", "contributors", "keywords", "scripts")),
+    "node-gyp": ("10.3.1", ("keywords", "scripts")),
+    "node-gyp/node_modules/abbrev": ("2.0.0", ("scripts",)),
+    "node-gyp/node_modules/isexe": ("3.1.1", ("scripts",)),
+    "node-gyp/node_modules/nopt": ("7.2.1", ("scripts",)),
+    "node-gyp/node_modules/which": ("4.0.0", ("scripts",)),
+    **{
+        f"node-screenshots-{platform}": ("0.2.8", ("keywords",))
+        for platform in (
+            "darwin-arm64", "linux-arm64-gnu", "linux-x64-gnu", "linux-x64-musl",
+            "win32-arm64-msvc", "win32-x64-msvc",
+        )
+    },
+}
+
+
+def npm_sidecar_recovery(cache):
+    installed = {}
+
+    def recover(relative, entry):
+        for package, (version, removed_fields) in sorted(
+            ASAR_NPM_RECOVERY.items(), key=lambda item: -len(item[0])
+        ):
+            prefix = f"node_modules/{package}/"
+            if relative.startswith(prefix):
+                break
+        else:
+            return None
+        integrity = entry.get("integrity", {})
+        checksum = integrity.get("hash", "")
+        if integrity.get("algorithm") != "SHA256" or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+            return None
+        name = package.rsplit("/node_modules/", 1)[-1]
+        key = (name, version)
+        if key not in installed:
+            installed[key] = cache / f"{len(installed)}-{version}"
+            npm_package(name, version, installed[key])
+        filename = relative.removeprefix(prefix)
+        source = safe_path(installed[key], filename)
+        if not source.is_file():
+            return None
+        data = source.read_bytes()
+
+        def matches(data):
+            return len(data) == entry.get("size") and hashlib.sha256(data).hexdigest() == checksum
+
+        if matches(data):
+            return data
+        if filename == "package.json":
+            # Electron's packaging step rewrites these manifests, dropping
+            # non-runtime fields. Verify the normalized bytes too.
+            manifest = json.loads(data)
+            for field in removed_fields:
+                manifest.pop(field, None)
+            data = json.dumps(manifest, indent=2, ensure_ascii=False).encode()
+            if matches(data):
+                return data
+        return None
+
+    return recover
+
+
 def package_json(app, module=None):
     path = app / "node_modules" / module if module else app
     return json.loads((path / "package.json").read_text())
@@ -338,12 +393,20 @@ def copy(source, target):
 def patch_linux(app):
     # The new enterprise IM SDK ships only Mach-O/Windows native components.
     # Upstream already has a fallback backend that excludes this extension.
-    target = app / "main/daemon-bootstrap.js"
-    code = target.read_text()
+    main = app / "main"
+    candidates = [
+        main / name for name in ("daemon-bootstrap.js", "daemon-wb-net-routing.js")
+        if (main / name).is_file()
+    ]
     pattern = r"(function createDesktopImChannelsBackend\([^)]*\)\{)if\(([^;]+?isOversea===!0)\)return (create(?:Headless|Unavailable)ImChannelsBackend)\(\);"
-    code, count = re.subn(pattern, r"\1if(process.platform===`linux`||\2)return \3();", code)
-    if count != 1:
+    matches = []
+    for target in candidates:
+        code, count = re.subn(pattern, r"\1if(process.platform===`linux`||\2)return \3();", target.read_text())
+        if count:
+            matches.append((target, code, count))
+    if len(matches) != 1 or matches[0][2] != 1:
         raise ValueError("Upstream enterprise IM startup guard changed; review the Linux patch")
+    target, code, _ = matches[0]
     target.write_text(code)
     return ["Use upstream IM fallback on Linux (native enterprise IM SDK unavailable)"]
 
@@ -456,6 +519,38 @@ License: MIT
     (package / "opt/WorkBuddy/chrome-sandbox").chmod(0o4755)
 
 
+def make_launcher_icon(source, target):
+    """Prepare a real 48px icon for hicolor desktop menu lookup."""
+    from PIL import Image
+
+    with Image.open(source) as image:
+        icon = image.convert("RGBA")
+        icon.thumbnail((48, 48), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (48, 48))
+        canvas.paste(icon, ((48 - icon.width) // 2, (48 - icon.height) // 2))
+        canvas.save(target, format="PNG")
+
+
+# Official Node.js 22.23.4 SHASUMS256.txt. Tencent's Linux donor can lag
+# behind the macOS application's exact CLI Node runtime requirement.
+NODE_RELEASE_SHA256 = {
+    ("22.23.4", "x64"): "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce",
+    ("22.23.4", "arm64"): "6287aa46b6c375d816e63ae66d024fbbfd70404825aabdfdf898a970871d2f4b",
+}
+
+
+def install_cli_node(runtime, version, machine):
+    checksum = NODE_RELEASE_SHA256.get((version, machine))
+    filename = f"node-v{version}-linux-{machine}.tar.xz"
+    url = f"https://nodejs.org/dist/v{version}/{filename}"
+    if not checksum:
+        checksum = published_node_checksum(version, filename)
+    archive = download(url, checksum)
+    shutil.rmtree(runtime)
+    unpack_tar(archive, runtime, strip=1)
+    return {"url": url, "sha256": checksum}
+
+
 def build(args):
     arch = os.environ.get("ARCH", "amd64")
     if arch not in ("amd64", "arm64"):
@@ -500,7 +595,10 @@ def build(args):
             copy(entry, port / entry.name)
     resources = port / "resources"
     app = resources / "app.asar.unpacked"
-    skipped = extract_asar(contents / "Resources/app.asar", app)
+    skipped = extract_asar(
+        contents / "Resources/app.asar", app,
+        recover_sidecar=npm_sidecar_recovery(work / "asar-npm-recovery"),
+    )
     patches = patch_linux(app)
     for name in ["wb-guest-sdk", "conversation-report.html", "startup-report.html"]:
         copy(contents / "Resources" / name, resources / name)
@@ -510,22 +608,23 @@ def build(args):
     copy(native / "runtime", resources / "runtime")
     runtime_source = app / "main/shell-env-async.js"
     main_code = (runtime_source if runtime_source.exists() else app / "main/index.js").read_text()
-    expected_runtimes = {}
-    for name, pattern in [
-        ("node", r'name:`node`,archiveFile:`node\.tar\.gz`,version:`([^`]+)`'),
-        ("python", r'name:`python`,archiveFile:`python\.tar\.gz`,version:`([^`]+)`'),
+    runtime_versions = {}
+    node_runtime_source = linux["url"]
+    for name, command, pattern in [
+        ("node", "node", r'name:`node`,archiveFile:`node\.tar\.gz`,version:`([^`]+)`'),
+        ("python", "python3", r'name:`python`,archiveFile:`python\.tar\.gz`,version:`([^`]+)`'),
     ]:
         expected = re.search(pattern, main_code)
         if not expected:
             raise ValueError(f"Source runtime declaration changed: {name}")
-        expected_runtimes[name] = expected[1]
-    node_runtime(resources / "runtime/node", expected_runtimes["node"], machine)
-    runtime_versions = {}
-    for name, command in [("node", "node"), ("python", "python3")]:
-        output = run(resources / "runtime" / name / "bin" / command, "--version", capture_output=True, text=True).stdout.strip()
-        if output.removeprefix("v").removeprefix("Python ") != expected_runtimes[name]:
-            raise ValueError(f"Linux donor runtime {output} does not match macOS {name} {expected_runtimes[name]}")
-        runtime_versions[name] = expected_runtimes[name]
+        runtime = resources / "runtime" / name
+        output = run(runtime / "bin" / command, "--version", capture_output=True, text=True).stdout.strip()
+        if name == "node" and output != f"v{expected[1]}":
+            node_runtime_source = install_cli_node(runtime, expected[1], machine)
+            output = run(runtime / "bin" / command, "--version", capture_output=True, text=True).stdout.strip()
+        if output.removeprefix("v").removeprefix("Python ") != expected[1]:
+            raise ValueError(f"Linux donor runtime {output} does not match macOS {name} {expected[1]}")
+        runtime_versions[name] = expected[1]
     native_cli = native / "app.asar.unpacked/cli"
     for name in [f"ripgrep/{machine}-linux", f"genie-trash/linux-{machine}"]:
         copy(native_cli / "vendor" / name, app / "cli/vendor" / name)
@@ -572,6 +671,7 @@ def build(args):
     copy(ROOT / "scripts/launch.sh", port / "launch-workbuddy")
     (port / "launch-workbuddy").chmod(0o755)
     copy(ROOT / "README.md", port / "README-linux.md")
+    make_launcher_icon(app / "resources/icon.png", port / "launcher-icon.png")
     (port / "NOTICE-linux.txt").write_text(
         "Unofficial compatibility package. WorkBuddy and its resources belong to Tencent\n"
         "or their respective rights holders; this package grants no additional license.\n"
@@ -581,6 +681,7 @@ def build(args):
         "Sources and platform helper provenance: port-manifest.json.\n")
     manifest = dict(version=version, packagingRevision=PACKAGING_REVISION, source=mac, linuxHelpers=linux,
                     electron=electron, tencentElectron=runtime_version, electronABI=abi, runtimes=runtime_versions,
+                    nodeRuntimeSource=node_runtime_source,
                     nativeModules=dict(sqlite=sqlite_version, koffi=koffi_version, pty=pty_version,
                                        screenshots=screenshots_version, sandbox=sandbox_version,
                                        harness=harness_version),
@@ -610,6 +711,7 @@ def build(args):
         launch.write_text('#!/bin/sh\nexec /opt/WorkBuddy/launch-workbuddy "$@"\n')
         launch.chmod(0o755)
         copy(ROOT / "WorkBuddy.desktop", package / "usr/share/applications/workbuddy.desktop")
+        copy(port / "launcher-icon.png", package / "usr/share/icons/hicolor/48x48/apps/workbuddy.png")
         copy(app / "resources/icon.png", package / "usr/share/icons/hicolor/1024x1024/apps/workbuddy.png")
         write_debian_metadata(package, package_version, version, electron, arch)
         output = dist / f"workbuddy_{package_version}_{arch}.deb"

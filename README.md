@@ -115,7 +115,8 @@ runtime does not currently match the macOS build, so no ARM release is produced.
 
 ## Build from source
 
-Requirements: Linux x86_64, Python 3.11+, `curl`, `tar` and `dpkg-deb`. Allow
+Requirements: Linux x86_64, Python 3.11+, Pillow (`python3-pil`), `curl`, `tar`
+and `dpkg-deb`. Allow
 about 10 GB of free disk for a fresh single build's extracted workspace and package
 staging, about 2 GB of downloads, and 15–30 minutes on a typical connection.
 Workspaces are retained under `work/` for local launch/debug, downloads remain in

@@ -1,20 +1,19 @@
 import base64
 import hashlib
-import io
 import json
 from pathlib import Path
 import plistlib
 import struct
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from build import (download, electron_version, extract_asar, github_release_asset,
-                   mac_app_contents, metadata, node_runtime, npm_package, patch_linux,
-                   pack_unpacked_asar, validate_runtime_version, write_debian_metadata)
+                   install_cli_node, mac_app_contents, metadata, npm_package,
+                   npm_sidecar_recovery, pack_unpacked_asar, patch_linux,
+                   validate_runtime_version, write_debian_metadata)
 
 
 class BuildTests(unittest.TestCase):
@@ -30,162 +29,88 @@ class BuildTests(unittest.TestCase):
         archive.write_bytes(struct.pack("<II", 4, len(body)) + body + data)
         return archive
 
-    def test_download_replaces_bad_cached_file_and_uses_unique_partial(self):
-        cache = self.root / "cache"
-        cache.mkdir()
-        cached = cache / "asset.tar.gz"
-        cached.write_bytes(b"stale")
-        payload = b"verified archive"
-        partial_paths = []
+    def test_recover_omitted_npm_sidecars_only_with_exact_integrity(self):
+        manifest = {"name": "node-addon-api", "version": "8.5.0", "main": "index.js"}
+        normalized = json.dumps(manifest, indent=2).encode()
+        license_data = b"license text"
+
+        def sidecar_entry(data):
+            return {
+                "unpacked": True,
+                "size": len(data),
+                "integrity": {"algorithm": "SHA256", "hash": hashlib.sha256(data).hexdigest()},
+            }
+
+        archive = self.archive({"node_modules": {"files": {"node-addon-api": {"files": {
+            "package.json": sidecar_entry(normalized),
+            "LICENSE.md": sidecar_entry(license_data),
+        }}}}})
+
+        def mock_install(name, version, destination):
+            self.assertEqual((name, version), ("node-addon-api", "8.5.0"))
+            destination.mkdir(parents=True)
+            (destination / "package.json").write_text(json.dumps({**manifest, "scripts": {"test": "x"}}))
+            (destination / "LICENSE.md").write_bytes(license_data)
+
+        output = self.root / "out"
+        with patch("build.npm_package", side_effect=mock_install) as install:
+            recover = npm_sidecar_recovery(self.root / "npm")
+            extract_asar(archive, output, recover_sidecar=recover)
+            install.assert_called_once()
+            self.assertIsNone(recover("node_modules/unknown/index.js", sidecar_entry(b"data")))
+            bad_index = sidecar_entry(b"license texT")
+            self.assertIsNone(recover("node_modules/node-addon-api/LICENSE.md", bad_index))
+            self.assertIsNone(recover("node_modules/node-addon-api/LICENSE.md", {"unpacked": True}))
+            bad_archive = self.archive({"node_modules": {"files": {"node-addon-api": {"files": {
+                "LICENSE.md": bad_index,
+            }}}}})
+            with self.assertRaisesRegex(FileNotFoundError, "Required ASAR sidecar is missing"):
+                extract_asar(bad_archive, self.root / "bad", recover_sidecar=recover)
+        base = output / "node_modules/node-addon-api"
+        self.assertEqual((base / "package.json").read_bytes(), normalized)
+        self.assertEqual((base / "LICENSE.md").read_bytes(), license_data)
+
+    def test_cli_node_uses_pinned_checksum_and_falls_back_to_vendor_manifest(self):
+        runtime = self.root / "node"
+        runtime.mkdir()
+        archive = self.root / "node.tar.xz"
+        with (patch("build.download", return_value=archive) as download,
+              patch("build.unpack_tar") as unpack):
+            pinned = install_cli_node(runtime, "22.23.4", "x64")
+        self.assertEqual(pinned["url"],
+                         "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz")
+        self.assertEqual(pinned["sha256"],
+                         "1805bcd35e6815559bd2eb97db438d3fdb0eb3a5e6a977b7c1badca76337e9ce")
+        download.assert_called_once_with(pinned["url"], pinned["sha256"])
+        unpack.assert_called_once_with(archive, runtime, strip=1)
+
+    def test_unpinned_cli_node_reads_the_vendor_manifest(self):
+        runtime = self.root / "node"
+        runtime.mkdir()
+        sums = "b" * 64 + "  node-v22.99.0-linux-x64.tar.xz\n"
 
         def fake_run(*args, **kwargs):
-            partial = Path(args[args.index("--output") + 1])
-            partial_paths.append(partial)
-            partial.write_bytes(payload)
-            return SimpleNamespace(stdout="")
+            self.assertIn("https://nodejs.org/dist/v22.99.0/SHASUMS256.txt", args)
+            return SimpleNamespace(stdout=sums)
 
-        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run):
-            result = download("https://example.test/asset.tar.gz",
-                              hashlib.sha256(payload).hexdigest())
+        customized = self.root / "node.tar.xz"
+        with (patch("build.run", side_effect=fake_run),
+              patch("build.download", return_value=customized) as download,
+              patch("build.unpack_tar")):
+            provenance = install_cli_node(runtime, "22.99.0", "x64")
+        self.assertEqual(provenance["url"],
+                         "https://nodejs.org/dist/v22.99.0/node-v22.99.0-linux-x64.tar.xz")
+        self.assertEqual(provenance["sha256"], "b" * 64)
+        download.assert_called_once_with(provenance["url"], "b" * 64)
 
-        self.assertEqual(result.read_bytes(), payload)
-        self.assertNotEqual(partial_paths[0], cached.with_name("asset.tar.gz.partial"))
-        self.assertEqual(list(cache.glob("*.partial")), [])
-
-    def test_download_removes_partial_after_checksum_failure(self):
-        cache = self.root / "cache"
-
-        def fake_run(*args, **kwargs):
-            Path(args[args.index("--output") + 1]).write_bytes(b"wrong")
-            return SimpleNamespace(stdout="")
-
-        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run):
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                download("https://example.test/asset.tar.gz", "a" * 64)
-
-        self.assertEqual(list(cache.iterdir()), [])
-
-    def test_github_release_asset_uses_published_sha256(self):
-        filename = "better-sqlite3-v1.2.3-electron-v136-linux-x64.tar.gz"
-        url = f"https://github.com/WiseLibs/better-sqlite3/releases/download/v1.2.3/{filename}"
-        release = {"assets": [{
-            "name": filename,
-            "browser_download_url": url,
-            "digest": "sha256:" + "a" * 64,
-        }]}
-        archive = self.root / filename
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(release))), \
-                patch("build.download", return_value=archive) as download_mock:
-            result = github_release_asset("WiseLibs/better-sqlite3", "v1.2.3", filename)
-
-        self.assertEqual(result, archive)
-        download_mock.assert_called_once_with(url, "a" * 64)
-
-    def test_github_release_asset_rejects_missing_digest(self):
-        filename = "native.tar.gz"
-        release = {"assets": [{
-            "name": filename,
-            "browser_download_url": (
-                f"https://github.com/WiseLibs/better-sqlite3/releases/download/v1.2.3/{filename}"),
-            "digest": None,
-        }]}
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(release))), \
-                patch("build.download") as download_mock:
-            with self.assertRaisesRegex(ValueError, "no SHA-256 digest"):
-                github_release_asset("WiseLibs/better-sqlite3", "v1.2.3", filename)
-        download_mock.assert_not_called()
-
-    def test_npm_package_removes_replaced_platform_module(self):
-        destination = self.root / "node_modules/koffi"
-        destination.mkdir(parents=True)
-        (destination / "old.node").write_bytes(b"macOS module")
-        archive = self.root / "koffi.tgz"
-        archive.write_bytes(b"verified archive")
-        integrity = base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
-        metadata = {"dist": {
-            "tarball": "https://registry.npmjs.org/koffi/-/koffi.tgz",
-            "integrity": "sha512-" + integrity,
-        }}
-
-        def fake_unpack(source, output, strip):
-            output.mkdir()
-            (output / "linux.node").write_bytes(b"Linux module")
-
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(metadata))), \
-                patch("build.download", return_value=archive), \
-                patch("build.unpack_tar", side_effect=fake_unpack):
-            npm_package("koffi", "2.0.0", destination)
-
-        self.assertTrue((destination / "linux.node").exists())
-        self.assertFalse((destination / "old.node").exists())
-        self.assertFalse((destination.parent / "koffi.stale").exists())
-
-    def test_npm_package_removes_bad_cached_archive_before_retry(self):
-        cache = self.root / "cache"
-        cache.mkdir()
-        archive = cache / "koffi.tgz"
-        archive.write_bytes(b"corrupt cached archive")
-        payload = b"verified npm archive"
-        integrity = base64.b64encode(hashlib.sha512(payload).digest()).decode()
-        metadata = {"dist": {
-            "tarball": "https://registry.npmjs.org/koffi/-/koffi.tgz",
-            "integrity": "sha512-" + integrity,
-        }}
-
-        def fake_run(*args, **kwargs):
-            if "--output" in args:
-                Path(args[args.index("--output") + 1]).write_bytes(payload)
-                return SimpleNamespace(stdout="")
-            return SimpleNamespace(stdout=json.dumps(metadata))
-
-        def fake_unpack(source, output, strip):
-            output.mkdir(parents=True)
-
-        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run), \
-                patch("build.unpack_tar", side_effect=fake_unpack):
-            with self.assertRaisesRegex(ValueError, "npm integrity mismatch"):
-                npm_package("koffi", "2.0.0", self.root / "first/node_modules/koffi")
-            self.assertFalse(archive.exists())
-            npm_package("koffi", "2.0.0", self.root / "retry/node_modules/koffi")
-
-        self.assertEqual(archive.read_bytes(), payload)
-
-    def test_international_metadata_uses_global_update_and_download_hosts(self):
-        response = {
-            "version": "5.12.3.45607466",
-            "url": "https://download.codebuddy.ai/workbuddy/saas/darwin-x64/"
-                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
-            "sha256hash": "a" * 64,
-        }
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
-            result = metadata("workbuddy-darwin-x64")
-        self.assertEqual(run.call_args.args[-1],
-                         "https://www.workbuddy.ai/v2/update?platform=workbuddy-darwin-x64")
-        self.assertEqual(result["packageVersion"], "5.12.3.45607466-0c00400a")
-
-    def test_china_metadata_is_reserved_for_linux_runtime_donor(self):
-        response = {
-            "version": "5.11.8.45417984",
-            "url": "https://download.codebuddy.cn/workbuddy/saas/linux-x64-deb/"
-                  "WorkBuddy-linux-x64-deb-5.11.8.45417984-2cb2a2cb.deb",
-            "sha256hash": "b" * 64,
-        }
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
-            result = metadata("workbuddy-linux-x64-deb", edition="china")
-        self.assertEqual(run.call_args.args[-1],
-                         "https://copilot.tencent.com/v2/update?platform=workbuddy-linux-x64-deb")
-        self.assertEqual(result["packageVersion"], "5.11.8.45417984-2cb2a2cb")
-
-    def test_international_metadata_rejects_china_download_host(self):
-        response = {
-            "version": "5.12.3.45607466",
-            "url": "https://download.codebuddy.cn/workbuddy/saas/darwin-x64/"
-                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
-            "sha256hash": "a" * 64,
-        }
-        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))):
-            with self.assertRaisesRegex(ValueError, "Unexpected upstream metadata"):
-                metadata("workbuddy-darwin-x64")
+    def test_unpinned_cli_node_rejects_a_version_missing_from_the_manifest(self):
+        runtime = self.root / "node"
+        runtime.mkdir()
+        with (patch("build.run", return_value=SimpleNamespace(stdout="c" * 64 + "  other.tar.xz\n")),
+              patch("build.download")):
+            with self.assertRaisesRegex(ValueError, "Cannot verify Node"):
+                install_cli_node(runtime, "22.99.0", "x64")
+        self.assertTrue(runtime.is_dir())
 
     def test_framework_version_is_read_from_source(self):
         # A future source version must not inherit the packaging host's runtime.
@@ -197,58 +122,6 @@ class BuildTests(unittest.TestCase):
     def test_missing_framework_fails(self):
         with self.assertRaises(ValueError):
             electron_version(self.root)
-
-    def test_international_app_bundle_name_is_discovered(self):
-        contents = self.root / "WorkBuddy AI.app/Contents"
-        contents.mkdir(parents=True)
-        self.assertEqual(mac_app_contents(self.root), contents)
-
-    def test_multiple_app_bundles_are_rejected(self):
-        for name in ("WorkBuddy.app", "WorkBuddy AI.app"):
-            (self.root / name / "Contents").mkdir(parents=True)
-        with self.assertRaisesRegex(ValueError, "Expected one macOS app bundle"):
-            mac_app_contents(self.root)
-
-    def test_node_runtime_keeps_matching_release(self):
-        runtime = self.root / "node"
-        (runtime / "bin").mkdir(parents=True)
-        with patch("build.run", return_value=SimpleNamespace(stdout="v22.23.4\n")) as run, \
-                patch("build.download") as download:
-            node_runtime(runtime, "22.23.4", "x64")
-        self.assertEqual(run.call_args.args, (runtime / "bin/node", "--version"))
-        download.assert_not_called()
-
-    def test_node_runtime_restores_declared_release_from_upstream(self):
-        runtime = self.root / "node"
-        (runtime / "bin").mkdir(parents=True)
-        (runtime / "stale").write_text("old")
-        archive = self.root / "node.tar.xz"
-        payload = b"#!/bin/sh\necho v22.23.4\n"
-        with tarfile.open(archive, "w:xz") as tar:
-            member = tarfile.TarInfo("node-v22.23.4-linux-x64/bin/node")
-            member.size = len(payload)
-            tar.addfile(member, io.BytesIO(payload))
-        sums = "a" * 64 + "  node-v22.23.4-linux-x64.tar.xz\n"
-        downloads = []
-
-        def fake_run(*args, **kwargs):
-            if args[0] == "curl":
-                return SimpleNamespace(stdout=sums)
-            return SimpleNamespace(stdout="v22.22.2\n")
-
-        def fake_download(url, checksum=None, filename=None):
-            downloads.append((url, checksum))
-            return archive
-
-        with patch("build.run", side_effect=fake_run), \
-                patch("build.download", side_effect=fake_download):
-            node_runtime(runtime, "22.23.4", "x64")
-        self.assertEqual((runtime / "bin/node").read_text(), payload.decode())
-        # The archive is overlaid, so donor-only files are left in place.
-        self.assertEqual((runtime / "stale").read_text(), "old")
-        self.assertFalse((runtime.parent / "node.upstream").exists())
-        self.assertEqual(downloads, [("https://nodejs.org/dist/v22.23.4/"
-                                      "node-v22.23.4-linux-x64.tar.xz", "a" * 64)])
 
     def test_packed_files_sidecars_and_executable_permissions(self):
         archive = self.archive({
@@ -372,6 +245,31 @@ class BuildTests(unittest.TestCase):
                                  f"if(process.platform===`linux`||config()?.isOversea===!0)return {fallback}();"
                                  "return nativeBackend(e)}")
 
+    def test_im_patch_513_layout_preserves_existing_guard(self):
+        main = self.root / "main"
+        main.mkdir()
+        target = main / "daemon-wb-net-routing.js"
+        original = ("function createDesktopImChannelsBackend(e,t){"
+                    "if(n.f()||x.D()?.isOversea===!0)return createUnavailableImChannelsBackend();"
+                    "return nativeBackend(e,t)}")
+        target.write_text(original)
+        patch_linux(self.root)
+        self.assertEqual(target.read_text(), original.replace("if(n.f()", "if(process.platform===`linux`||n.f()"))
+
+    def test_im_patch_refuses_ambiguous_targets_before_writing(self):
+        main = self.root / "main"
+        main.mkdir()
+        code = ("function createDesktopImChannelsBackend(e){"
+                "if(config()?.isOversea===!0)return createUnavailableImChannelsBackend();"
+                "return nativeBackend(e)}")
+        targets = [main / name for name in ("daemon-bootstrap.js", "daemon-wb-net-routing.js")]
+        for target in targets:
+            target.write_text(code)
+        with self.assertRaisesRegex(ValueError, "startup guard changed"):
+            patch_linux(self.root)
+        for target in targets:
+            self.assertEqual(target.read_text(), code)
+
     def test_vendor_runtime_requires_matching_electron_base(self):
         validate_runtime_version("37.10.3", "37.10.3-24")
         with self.assertRaises(ValueError):
@@ -390,6 +288,19 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(extract_asar(archive, output), [])
         self.assertEqual((output / "main/index.js").read_text(), "module.exports = 42")
         self.assertTrue((output / "tool").stat().st_mode & 0o111)
+
+    def test_china_metadata_is_reserved_for_linux_runtime_donor(self):
+        response = {
+            "version": "5.11.8.45417984",
+            "url": "https://download.codebuddy.cn/workbuddy/saas/linux-x64-deb/"
+                  "WorkBuddy-linux-x64-deb-5.11.8.45417984-2cb2a2cb.deb",
+            "sha256hash": "b" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
+            result = metadata("workbuddy-linux-x64-deb", edition="china")
+        self.assertEqual(run.call_args.args[-1],
+                         "https://copilot.tencent.com/v2/update?platform=workbuddy-linux-x64-deb")
+        self.assertEqual(result["packageVersion"], "5.11.8.45417984-2cb2a2cb")
 
     def test_debian_metadata_satisfies_policy(self):
         package = self.root / "deb"
@@ -430,6 +341,161 @@ class BuildTests(unittest.TestCase):
             script = package / "DEBIAN" / name
             self.assertTrue(script.stat().st_mode & 0o111, f"{name} must be executable")
             subprocess.run(["sh", "-n", str(script)], check=True)
+
+    def test_download_removes_partial_after_checksum_failure(self):
+        cache = self.root / "cache"
+
+        def fake_run(*args, **kwargs):
+            Path(args[args.index("--output") + 1]).write_bytes(b"wrong")
+            return SimpleNamespace(stdout="")
+
+        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                download("https://example.test/asset.tar.gz", "a" * 64)
+
+        self.assertEqual(list(cache.iterdir()), [])
+
+    def test_download_replaces_bad_cached_file_and_uses_unique_partial(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        cached = cache / "asset.tar.gz"
+        cached.write_bytes(b"stale")
+        payload = b"verified archive"
+        partial_paths = []
+
+        def fake_run(*args, **kwargs):
+            partial = Path(args[args.index("--output") + 1])
+            partial_paths.append(partial)
+            partial.write_bytes(payload)
+            return SimpleNamespace(stdout="")
+
+        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run):
+            result = download("https://example.test/asset.tar.gz",
+                              hashlib.sha256(payload).hexdigest())
+
+        self.assertEqual(result.read_bytes(), payload)
+        self.assertNotEqual(partial_paths[0], cached.with_name("asset.tar.gz.partial"))
+        self.assertEqual(list(cache.glob("*.partial")), [])
+
+    def test_github_release_asset_rejects_missing_digest(self):
+        filename = "native.tar.gz"
+        release = {"assets": [{
+            "name": filename,
+            "browser_download_url": (
+                f"https://github.com/WiseLibs/better-sqlite3/releases/download/v1.2.3/{filename}"),
+            "digest": None,
+        }]}
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(release))), \
+                patch("build.download") as download_mock:
+            with self.assertRaisesRegex(ValueError, "no SHA-256 digest"):
+                github_release_asset("WiseLibs/better-sqlite3", "v1.2.3", filename)
+        download_mock.assert_not_called()
+
+    def test_github_release_asset_uses_published_sha256(self):
+        filename = "better-sqlite3-v1.2.3-electron-v136-linux-x64.tar.gz"
+        url = f"https://github.com/WiseLibs/better-sqlite3/releases/download/v1.2.3/{filename}"
+        release = {"assets": [{
+            "name": filename,
+            "browser_download_url": url,
+            "digest": "sha256:" + "a" * 64,
+        }]}
+        archive = self.root / filename
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(release))), \
+                patch("build.download", return_value=archive) as download_mock:
+            result = github_release_asset("WiseLibs/better-sqlite3", "v1.2.3", filename)
+
+        self.assertEqual(result, archive)
+        download_mock.assert_called_once_with(url, "a" * 64)
+
+    def test_international_app_bundle_name_is_discovered(self):
+        contents = self.root / "WorkBuddy AI.app/Contents"
+        contents.mkdir(parents=True)
+        self.assertEqual(mac_app_contents(self.root), contents)
+
+    def test_international_metadata_rejects_china_download_host(self):
+        response = {
+            "version": "5.12.3.45607466",
+            "url": "https://download.codebuddy.cn/workbuddy/saas/darwin-x64/"
+                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))):
+            with self.assertRaisesRegex(ValueError, "Unexpected upstream metadata"):
+                metadata("workbuddy-darwin-x64")
+
+    def test_international_metadata_uses_global_update_and_download_hosts(self):
+        response = {
+            "version": "5.12.3.45607466",
+            "url": "https://download.codebuddy.ai/workbuddy/saas/darwin-x64/"
+                  "WorkBuddy-darwin-x64-5.12.3.45607466-0c00400a.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))) as run:
+            result = metadata("workbuddy-darwin-x64")
+        self.assertEqual(run.call_args.args[-1],
+                         "https://www.workbuddy.ai/v2/update?platform=workbuddy-darwin-x64")
+        self.assertEqual(result["packageVersion"], "5.12.3.45607466-0c00400a")
+
+    def test_multiple_app_bundles_are_rejected(self):
+        for name in ("WorkBuddy.app", "WorkBuddy AI.app"):
+            (self.root / name / "Contents").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Expected one macOS app bundle"):
+            mac_app_contents(self.root)
+
+    def test_npm_package_removes_bad_cached_archive_before_retry(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        archive = cache / "koffi.tgz"
+        archive.write_bytes(b"corrupt cached archive")
+        payload = b"verified npm archive"
+        integrity = base64.b64encode(hashlib.sha512(payload).digest()).decode()
+        metadata = {"dist": {
+            "tarball": "https://registry.npmjs.org/koffi/-/koffi.tgz",
+            "integrity": "sha512-" + integrity,
+        }}
+
+        def fake_run(*args, **kwargs):
+            if "--output" in args:
+                Path(args[args.index("--output") + 1]).write_bytes(payload)
+                return SimpleNamespace(stdout="")
+            return SimpleNamespace(stdout=json.dumps(metadata))
+
+        def fake_unpack(source, output, strip):
+            output.mkdir(parents=True)
+
+        with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run), \
+                patch("build.unpack_tar", side_effect=fake_unpack):
+            with self.assertRaisesRegex(ValueError, "npm integrity mismatch"):
+                npm_package("koffi", "2.0.0", self.root / "first/node_modules/koffi")
+            self.assertFalse(archive.exists())
+            npm_package("koffi", "2.0.0", self.root / "retry/node_modules/koffi")
+
+        self.assertEqual(archive.read_bytes(), payload)
+
+    def test_npm_package_removes_replaced_platform_module(self):
+        destination = self.root / "node_modules/koffi"
+        destination.mkdir(parents=True)
+        (destination / "old.node").write_bytes(b"macOS module")
+        archive = self.root / "koffi.tgz"
+        archive.write_bytes(b"verified archive")
+        integrity = base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+        metadata = {"dist": {
+            "tarball": "https://registry.npmjs.org/koffi/-/koffi.tgz",
+            "integrity": "sha512-" + integrity,
+        }}
+
+        def fake_unpack(source, output, strip):
+            output.mkdir()
+            (output / "linux.node").write_bytes(b"Linux module")
+
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(metadata))), \
+                patch("build.download", return_value=archive), \
+                patch("build.unpack_tar", side_effect=fake_unpack):
+            npm_package("koffi", "2.0.0", destination)
+
+        self.assertTrue((destination / "linux.node").exists())
+        self.assertFalse((destination / "old.node").exists())
+        self.assertFalse((destination.parent / "koffi.stale").exists())
 
     def test_postinst_preserves_port_launcher_and_restores_vendor_removed_launcher(self):
         package = self.root / "deb"
@@ -477,6 +543,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(command.read_text(),
                          '#!/bin/sh\nexec ' + str(launcher_target) + ' "$@"\n')
         self.assertTrue(command.stat().st_mode & 0o111)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 if __name__ == "__main__":
