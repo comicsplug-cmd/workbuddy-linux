@@ -2,6 +2,7 @@
 """Port the macOS resources, keeping a standard Electron resources layout."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import formatdate
 import gzip
 import hashlib
@@ -23,7 +24,13 @@ UPDATE = {
     "international": "https://www.workbuddy.ai/v2/update?platform=",
     "china": "https://copilot.tencent.com/v2/update?platform=",
 }
-PACKAGING_REVISION = 9
+# Official download hosts observed in each edition's update feed. Keep this
+# an allowlist: metadata validation still rejects unknown hosts.
+DOWNLOAD_HOSTS = {
+    "international": ("download.codebuddy.ai", "download.workbuddystatic-intl.com"),
+    "china": ("download.codebuddy.cn",),
+}
+PACKAGING_REVISION = 10
 
 # Small metadata requests should ride out transient HTTP failures; large
 # downloads use the same retries but no total transfer timeout.
@@ -39,26 +46,49 @@ def digest(path, algorithm="sha256"):
         return hashlib.file_digest(stream, algorithm).digest()
 
 
-def download(url, checksum=None, filename=None):
+def download(url, checksum=None, filename=None, algorithm="sha256"):
+    """Download a file, caching by content hash when a checksum is given.
+
+    Every cache hit is verified against the expected hash. A corrupt entry is
+    replaced in the same run rather than failing the build.
+    """
     CACHE.mkdir(parents=True, exist_ok=True)
-    path = CACHE / (filename or url.rsplit("/", 1)[-1])
+    name = filename or url.rsplit("/", 1)[-1]
+    if checksum:
+        expected = checksum.lower()
+        digest_hex_len = hashlib.new(algorithm).digest_size * 2
+        if not re.fullmatch(rf"[0-9a-f]{{{digest_hex_len}}}", expected):
+            raise ValueError(f"Invalid {algorithm} checksum for {url}")
+        directory = CACHE / f"{algorithm}-{expected}"
+        path = directory / name
+    else:
+        expected = None
+        directory = CACHE
+        path = directory / name
     if path.exists():
-        if checksum is None or digest(path).hex() == checksum.lower():
+        if expected is None or digest(path, algorithm).hex() == expected:
             return path
         path.unlink(missing_ok=True)
 
+    directory.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".partial", dir=CACHE)
+        prefix=f".{path.name}.", suffix=".partial", dir=directory)
     os.close(descriptor)
     partial = Path(temporary)
     try:
         run("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "5",
             "--retry-all-errors", "--connect-timeout", "30", "--output", partial, url)
-        if checksum and digest(partial).hex() != checksum.lower():
-            raise ValueError(f"SHA-256 mismatch: {url}")
+        if expected is not None and digest(partial, algorithm).hex() != expected:
+            label = {"sha256": "SHA-256", "sha512": "SHA-512"}.get(algorithm, algorithm.upper())
+            raise ValueError(f"{label} mismatch: {url}")
         partial.replace(path)
     finally:
         partial.unlink(missing_ok=True)
+        if expected is not None:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
     return path
 
 
@@ -70,8 +100,8 @@ def metadata(platform, edition="international"):
                  capture_output=True, text=True)
     data = json.loads(result.stdout)
     target = platform.removeprefix("workbuddy-")
-    download_domain = "codebuddy.ai" if edition == "international" else "codebuddy.cn"
-    pattern = (r"https://download\." + re.escape(download_domain) +
+    hosts = "|".join(re.escape(host) for host in DOWNLOAD_HOSTS[edition])
+    pattern = (r"https://(?:" + hosts + r")" +
                r"/workbuddy/saas/" + re.escape(target) + r"/WorkBuddy-" + re.escape(target) +
                r"-(\d+(?:\.\d+)+)-([0-9a-f]+)\.(zip|deb)")
     match = re.fullmatch(pattern, data["url"])
@@ -257,14 +287,23 @@ def published_node_checksum(version, filename):
     return match[1]
 
 
+def npm_integrity_checksum(integrity):
+    """Convert an npm integrity string into an algorithm and hex checksum."""
+    token = integrity.split()[0]
+    algorithm, encoded = token.split("-", 1)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", algorithm):
+        raise ValueError(f"Unsupported npm integrity algorithm: {integrity}")
+    return algorithm, base64.b64decode(encoded, validate=True).hex()
+
+
 def npm_package(name, version, destination):
     url = "https://registry.npmjs.org/" + name + "/" + version
     info = json.loads(run("curl", "-fsSL", *CURL_SMALL, url, capture_output=True, text=True).stdout)
     dist = info["dist"]
-    archive = download(dist["tarball"])
-    algorithm, expected = dist["integrity"].split("-", 1)
+    algorithm, checksum = npm_integrity_checksum(dist["integrity"])
+    archive = download(dist["tarball"], checksum, algorithm=algorithm)
+    expected = dist["integrity"].split()[0].split("-", 1)[1]
     if base64.b64encode(digest(archive, algorithm)).decode() != expected:
-        archive.unlink(missing_ok=True)
         raise ValueError(f"npm integrity mismatch: {name}@{version}")
     stale = None
     if destination.exists():
@@ -382,12 +421,82 @@ def package_json(app, module=None):
     return json.loads((path / "package.json").read_text())
 
 
-def copy(source, target):
+def link_or_copy(source, target):
+    source, target = Path(source), Path(target)
+    # chrome-sandbox gets special setuid permissions in the Debian package;
+    # copy it so chmod cannot mutate the shared portable tree.
+    if source.name == "chrome-sandbox":
+        shutil.copy2(source, target)
+        return
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
+def copy(source, target, hardlink=False):
+    source, target = Path(source), Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
-        shutil.copytree(source, target, symlinks=True)
+        shutil.copytree(
+            source, target, symlinks=True,
+            copy_function=link_or_copy if hardlink else shutil.copy2)
     else:
-        shutil.copy2(source, target)
+        (link_or_copy if hardlink else shutil.copy2)(source, target)
+
+
+def normalize_mtimes(root, epoch):
+    root = Path(root)
+    paths = [root, *root.rglob("*")]
+    for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+        try:
+            os.utime(path, (epoch, epoch), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            if not path.is_symlink():
+                os.utime(path, (epoch, epoch))
+
+
+def normalize_modes(root):
+    for path in Path(root).rglob("*"):
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+        elif path.name != "chrome-sandbox":
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+
+
+def build_epoch(source_metadata):
+    override = os.environ.get("SOURCE_DATE_EPOCH")
+    if override is not None:
+        if not re.fullmatch(r"\d+", override):
+            raise ValueError(f"Invalid SOURCE_DATE_EPOCH: {override}")
+        return int(override)
+    timestamp = source_metadata.get("timestamp")
+    if isinstance(timestamp, int) and timestamp >= 0:
+        return timestamp
+    return 0
+
+
+def write_tar_gz(output, directory, epoch, member="WorkBuddy"):
+    """Create a reproducible gzip-compressed tar archive."""
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "tar", "--sort=name", "--format=gnu", "--owner=0", "--group=0",
+        "--numeric-owner", f"--mtime=@{epoch}", "-cf", "-",
+        "-C", str(directory), member,
+    ]
+    with output.open("wb") as target:
+        gzip_process = subprocess.Popen(["gzip", "-n"], stdin=subprocess.PIPE, stdout=target)
+        try:
+            tar_process = subprocess.Popen(command, stdout=gzip_process.stdin)
+        finally:
+            gzip_process.stdin.close()
+        tar_status = tar_process.wait()
+        gzip_status = gzip_process.wait()
+        if tar_status or gzip_status:
+            raise subprocess.CalledProcessError(tar_status or gzip_status, command)
 
 
 def patch_linux(app):
@@ -411,7 +520,7 @@ def patch_linux(app):
     return ["Use upstream IM fallback on Linux (native enterprise IM SDK unavailable)"]
 
 
-def write_debian_metadata(package, package_version, version, electron, arch):
+def write_debian_metadata(package, package_version, version, electron, arch, epoch=None):
     """Write the control data and policy files a Debian package needs.
 
     Kept separate from the payload assembly so the packaging rules can be
@@ -419,7 +528,10 @@ def write_debian_metadata(package, package_version, version, electron, arch):
     """
     control = package / "DEBIAN/control"
     control.parent.mkdir(parents=True, exist_ok=True)
-    size = run("du", "-sk", package, capture_output=True, text=True).stdout.split()[0]
+    size = 0
+    for path in package.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            size += max(1, (path.stat().st_size + 1023) // 1024)
     control.write_text(f"""Package: workbuddy
 Version: {package_version}
 Architecture: {arch}
@@ -470,18 +582,27 @@ License: MIT
  The build and packaging scripts are licensed under the MIT license; the full
  text is installed as /usr/share/doc/workbuddy/packaging-LICENSE.
 """)
+    if epoch is None:
+        changelog_date = formatdate(localtime=True)
+    else:
+        changelog_date = formatdate(epoch, localtime=False, usegmt=True).replace(" GMT", " +0000")
     changelog = (
         f"workbuddy ({package_version}) unstable; urgency=medium\n\n"
         f"  * Repackage WorkBuddy {version} from the upstream macOS build.\n"
         f"  * Reuse Tencent's Linux Electron {electron} runtime and native modules.\n\n"
         f" -- comicsplug-cmd <comicsplug-cmd@users.noreply.github.com>  "
-        + formatdate(localtime=True) + "\n")
+        + changelog_date + "\n")
     (docs / "changelog.Debian.gz").write_bytes(gzip.compress(changelog.encode(), mtime=0))
-    # dpkg verifies the payload against md5sums on upgrade.
+    # dpkg verifies the payload against md5sums on upgrade. Stream the hashes
+    # so large runtime files do not get loaded into memory all at once.
     sums = []
     for path in sorted(package.rglob("*")):
+        if path.is_symlink():
+            continue
         if path.is_file() and "DEBIAN" not in path.relative_to(package).parts:
-            sums.append(f"{hashlib.md5(path.read_bytes()).hexdigest()}  {path.relative_to(package).as_posix()}\n")
+            with path.open("rb") as stream:
+                checksum = hashlib.file_digest(stream, "md5").hexdigest()
+            sums.append(f"{checksum}  {path.relative_to(package).as_posix()}\n")
     (package / "DEBIAN/md5sums").write_text("".join(sums))
     cache_refresh = """refresh_caches() {
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -511,12 +632,10 @@ License: MIT
     for name in ("postinst", "postrm"):
         (package / "DEBIAN" / name).chmod(0o755)
     # Files copied from the working tree keep its group-write bit.
-    for path in package.rglob("*"):
-        if path.is_dir():
-            path.chmod(0o755)
-        elif path.name != "chrome-sandbox":
-            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+    normalize_modes(package)
     (package / "opt/WorkBuddy/chrome-sandbox").chmod(0o4755)
+    if epoch is not None:
+        normalize_mtimes(package, epoch)
 
 
 def make_launcher_icon(source, target):
@@ -567,6 +686,7 @@ def build(args):
     version = mac["packageVersion"]
     if not re.fullmatch(r"\d+(?:\.\d+)+-[0-9a-f]+", version):
         raise ValueError(f"Invalid package version: {version}")
+    epoch = build_epoch(mac)
     (ROOT / "work").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"{version}-{arch}-", dir=ROOT / "work"))
     source = download(mac["url"], mac["sha256hash"])
@@ -679,7 +799,7 @@ def build(args):
         "Electron: see LICENSE and LICENSES.chromium.html in this directory.\n"
         "Other third-party notices are retained alongside their packages and runtimes.\n"
         "Sources and platform helper provenance: port-manifest.json.\n")
-    manifest = dict(version=version, packagingRevision=PACKAGING_REVISION, source=mac, linuxHelpers=linux,
+    manifest = dict(version=version, packagingRevision=PACKAGING_REVISION, buildEpoch=epoch, source=mac, linuxHelpers=linux,
                     electron=electron, tencentElectron=runtime_version, electronABI=abi, runtimes=runtime_versions,
                     nodeRuntimeSource=node_runtime_source,
                     nativeModules=dict(sqlite=sqlite_version, koffi=koffi_version, pty=pty_version,
@@ -697,15 +817,18 @@ def build(args):
 
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    outputs = []
     package_version = f"{version}-{PACKAGING_REVISION}"
-    if args.format in ("all", "portable"):
+    normalize_modes(port)
+    normalize_mtimes(port, epoch)
+
+    def build_portable():
         output = dist / f"workbuddy_{package_version}_{arch}.tar.gz"
-        run("tar", "-czf", output, "-C", work, "WorkBuddy")
-        outputs.append(output)
-    if args.format in ("all", "deb"):
+        write_tar_gz(output, work, epoch)
+        return output
+
+    def build_deb():
         package = work / "deb"
-        copy(port, package / "opt/WorkBuddy")
+        copy(port, package / "opt/WorkBuddy", hardlink=True)
         launch = package / "usr/bin/workbuddy"
         launch.parent.mkdir(parents=True)
         launch.write_text('#!/bin/sh\nexec /opt/WorkBuddy/launch-workbuddy "$@"\n')
@@ -713,10 +836,18 @@ def build(args):
         copy(ROOT / "WorkBuddy.desktop", package / "usr/share/applications/workbuddy.desktop")
         copy(port / "launcher-icon.png", package / "usr/share/icons/hicolor/48x48/apps/workbuddy.png")
         copy(app / "resources/icon.png", package / "usr/share/icons/hicolor/1024x1024/apps/workbuddy.png")
-        write_debian_metadata(package, package_version, version, electron, arch)
+        write_debian_metadata(package, package_version, version, electron, arch, epoch=epoch)
         output = dist / f"workbuddy_{package_version}_{arch}.deb"
         run("dpkg-deb", "--root-owner-group", "-Zzstd", "--build", package, output)
-        outputs.append(output)
+        return output
+
+    tasks = []
+    if args.format in ("all", "portable"):
+        tasks.append(build_portable)
+    if args.format in ("all", "deb"):
+        tasks.append(build_deb)
+    with ThreadPoolExecutor(max_workers=len(tasks) or 1) as executor:
+        outputs = [future.result() for future in [executor.submit(task) for task in tasks]]
     for output in outputs:
         output.with_name(output.name + ".sha256").write_text(digest(output).hex() + "  " + output.name + "\n")
         print(f"Built {output}", flush=True)
