@@ -10,10 +10,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from build import (download, electron_version, extract_asar, github_release_asset,
-                   install_cli_node, mac_app_contents, metadata, npm_package,
+from build import (build_epoch, download, electron_version, extract_asar,
+                   github_release_asset, install_cli_node, mac_app_contents,
+                   metadata, normalize_mtimes, npm_package,
                    npm_sidecar_recovery, pack_unpacked_asar, patch_linux,
-                   validate_runtime_version, write_debian_metadata)
+                   validate_runtime_version, write_debian_metadata, write_tar_gz)
 
 
 class BuildTests(unittest.TestCase):
@@ -342,6 +343,52 @@ class BuildTests(unittest.TestCase):
             self.assertTrue(script.stat().st_mode & 0o111, f"{name} must be executable")
             subprocess.run(["sh", "-n", str(script)], check=True)
 
+    def test_debian_metadata_uses_declared_epoch_deterministically(self):
+        changelogs = []
+        for index in range(2):
+            package = self.root / f"deb{index}"
+            (package / "opt/WorkBuddy").mkdir(parents=True)
+            sandbox = package / "opt/WorkBuddy/chrome-sandbox"
+            sandbox.write_text("sandbox")
+            sandbox.chmod(0o755)
+            (package / "usr/share/applications").mkdir(parents=True)
+            desktop = package / "usr/share/applications/workbuddy.desktop"
+            desktop.write_text("[Desktop Entry]\nName=WorkBuddy\n")
+            write_debian_metadata(package, "1.2.3-4", "1.2.3", "37.0.0", "amd64",
+                                  epoch=1700000000)
+            data = (package / "usr/share/doc/workbuddy/changelog.Debian.gz").read_bytes()
+            changelogs.append(data)
+            self.assertIn(b"+0000", __import__("gzip").decompress(data))
+            expected = 1700000000
+            self.assertEqual((package / "opt/WorkBuddy/chrome-sandbox").stat().st_mtime, expected)
+            self.assertEqual((package / "DEBIAN/control").stat().st_mtime, expected)
+        self.assertEqual(changelogs[0], changelogs[1])
+
+    def test_tar_gz_is_reproducible_for_same_epoch(self):
+        source = self.root / "tree"
+        source.mkdir()
+        (source / "a.txt").write_text("alpha")
+        sub = source / "sub"
+        sub.mkdir()
+        (sub / "b.bin").write_bytes(b"beta")
+        first = self.root / "first.tar.gz"
+        second = self.root / "second.tar.gz"
+        write_tar_gz(first, self.root, 1700000000, member="tree")
+        normalize_mtimes(source, 1700000000)
+        write_tar_gz(second, self.root, 1700000000, member="tree")
+        self.assertEqual(hashlib.sha256(first.read_bytes()).hexdigest(),
+                         hashlib.sha256(second.read_bytes()).hexdigest())
+
+    def test_build_epoch_prefers_override_and_falls_back_to_metadata(self):
+        with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "42"}, clear=False):
+            self.assertEqual(build_epoch({"timestamp": 7}), 42)
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(build_epoch({"timestamp": 7}), 7)
+            self.assertEqual(build_epoch({}), 0)
+        with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "not-a-number"}, clear=False):
+            with self.assertRaises(ValueError):
+                build_epoch({})
+
     def test_download_removes_partial_after_checksum_failure(self):
         cache = self.root / "cache"
 
@@ -357,10 +404,11 @@ class BuildTests(unittest.TestCase):
 
     def test_download_replaces_bad_cached_file_and_uses_unique_partial(self):
         cache = self.root / "cache"
-        cache.mkdir()
-        cached = cache / "asset.tar.gz"
-        cached.write_bytes(b"stale")
         payload = b"verified archive"
+        checksum = hashlib.sha256(payload).hexdigest()
+        cached = cache / f"sha256-{checksum}" / "asset.tar.gz"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"stale")
         partial_paths = []
 
         def fake_run(*args, **kwargs):
@@ -370,12 +418,26 @@ class BuildTests(unittest.TestCase):
             return SimpleNamespace(stdout="")
 
         with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run):
-            result = download("https://example.test/asset.tar.gz",
-                              hashlib.sha256(payload).hexdigest())
+            result = download("https://example.test/asset.tar.gz", checksum)
 
+        self.assertEqual(result, cached)
         self.assertEqual(result.read_bytes(), payload)
         self.assertNotEqual(partial_paths[0], cached.with_name("asset.tar.gz.partial"))
-        self.assertEqual(list(cache.glob("*.partial")), [])
+        self.assertEqual(list(cache.rglob("*.partial")), [])
+
+    def test_download_cache_hit_is_content_addressed_and_skips_network(self):
+        cache = self.root / "cache"
+        payload = b"verified archive"
+        checksum = hashlib.sha256(payload).hexdigest()
+        directory = cache / f"sha256-{checksum}"
+        directory.mkdir(parents=True)
+        (directory / "asset.tar.gz").write_bytes(payload)
+
+        with patch("build.CACHE", cache), patch("build.run") as run_mock:
+            result = download("https://example.test/asset.tar.gz", checksum)
+
+        self.assertEqual(result, directory / "asset.tar.gz")
+        run_mock.assert_not_called()
 
     def test_github_release_asset_rejects_missing_digest(self):
         filename = "native.tar.gz"
@@ -423,6 +485,28 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected upstream metadata"):
                 metadata("workbuddy-darwin-x64")
 
+    def test_international_metadata_accepts_allowed_static_host(self):
+        response = {
+            "version": "5.13.4.47406245",
+            "url": "https://download.workbuddystatic-intl.com/workbuddy/saas/darwin-x64/"
+                   "WorkBuddy-darwin-x64-5.13.4.47406245-82cc282b.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))):
+            result = metadata("workbuddy-darwin-x64")
+        self.assertEqual(result["packageVersion"], "5.13.4.47406245-82cc282b")
+
+    def test_metadata_rejects_unknown_download_host(self):
+        response = {
+            "version": "5.13.4.47406245",
+            "url": "https://download.example.test/workbuddy/saas/darwin-x64/"
+                   "WorkBuddy-darwin-x64-5.13.4.47406245-82cc282b.zip",
+            "sha256hash": "a" * 64,
+        }
+        with patch("build.run", return_value=SimpleNamespace(stdout=json.dumps(response))):
+            with self.assertRaisesRegex(ValueError, "Unexpected upstream metadata"):
+                metadata("workbuddy-darwin-x64")
+
     def test_international_metadata_uses_global_update_and_download_hosts(self):
         response = {
             "version": "5.12.3.45607466",
@@ -442,20 +526,24 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Expected one macOS app bundle"):
             mac_app_contents(self.root)
 
-    def test_npm_package_removes_bad_cached_archive_before_retry(self):
+    def test_npm_package_replaces_bad_cached_archive_in_one_run(self):
         cache = self.root / "cache"
-        cache.mkdir()
-        archive = cache / "koffi.tgz"
-        archive.write_bytes(b"corrupt cached archive")
         payload = b"verified npm archive"
+        checksum = hashlib.sha512(payload).hexdigest()
+        archive = cache / f"sha512-{checksum}" / "koffi.tgz"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"corrupt cached archive")
         integrity = base64.b64encode(hashlib.sha512(payload).digest()).decode()
         metadata = {"dist": {
             "tarball": "https://registry.npmjs.org/koffi/-/koffi.tgz",
             "integrity": "sha512-" + integrity,
         }}
+        downloads = 0
 
         def fake_run(*args, **kwargs):
+            nonlocal downloads
             if "--output" in args:
+                downloads += 1
                 Path(args[args.index("--output") + 1]).write_bytes(payload)
                 return SimpleNamespace(stdout="")
             return SimpleNamespace(stdout=json.dumps(metadata))
@@ -463,14 +551,14 @@ class BuildTests(unittest.TestCase):
         def fake_unpack(source, output, strip):
             output.mkdir(parents=True)
 
+        destination = self.root / "node_modules/koffi"
         with patch("build.CACHE", cache), patch("build.run", side_effect=fake_run), \
                 patch("build.unpack_tar", side_effect=fake_unpack):
-            with self.assertRaisesRegex(ValueError, "npm integrity mismatch"):
-                npm_package("koffi", "2.0.0", self.root / "first/node_modules/koffi")
-            self.assertFalse(archive.exists())
-            npm_package("koffi", "2.0.0", self.root / "retry/node_modules/koffi")
+            npm_package("koffi", "2.0.0", destination)
 
+        self.assertEqual(downloads, 1)
         self.assertEqual(archive.read_bytes(), payload)
+        self.assertTrue(destination.is_dir())
 
     def test_npm_package_removes_replaced_platform_module(self):
         destination = self.root / "node_modules/koffi"
@@ -543,10 +631,6 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(command.read_text(),
                          '#!/bin/sh\nexec ' + str(launcher_target) + ' "$@"\n')
         self.assertTrue(command.stat().st_mode & 0o111)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 if __name__ == "__main__":

@@ -137,7 +137,9 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 
 Useful environment variables: `ARCH=amd64`, `VERSION`, `SOURCE_URL` and
 `SOURCE_SHA256` (to rebuild a specific release), `ELECTRON_VERSION` (must match the
-macOS framework), `WORKBUDDY_DISABLE_CODE_CACHE=1` (to troubleshoot the V8 cache).
+macOS framework), `SOURCE_DATE_EPOCH` (override the upstream metadata timestamp used
+for reproducible package timestamps), `WORKBUDDY_DISABLE_CODE_CACHE=1` (to troubleshoot
+the V8 cache).
 
 ### Verify a build
 
